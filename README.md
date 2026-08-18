@@ -1,3 +1,5 @@
+[![MseeP.ai Security Assessment Badge](https://mseep.net/pr/abhinavvarma02-agentops-evalbench-mcp-badge.png)](https://mseep.ai/app/abhinavvarma02-agentops-evalbench-mcp)
+
 # AgentOps EvalBench MCP
 
 > MCP-powered LLM evaluation and observability platform for testing RAG and agentic AI systems across groundedness, hallucination risk, retrieval quality, latency, and cost.
