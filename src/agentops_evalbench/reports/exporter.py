@@ -53,7 +53,7 @@ def _metric_rows(report: dict) -> list[str]:
             and run["avg_answer_relevance"] >= th["min_answer_relevance"],
         ),
         (
-            "Retrieval quality",
+            "Retrieval relevance proxy",
             run["avg_retrieval_score"],
             f">= {th['min_retrieval_score']}",
             run["avg_retrieval_score"] is not None
@@ -97,7 +97,19 @@ def render_markdown(report: dict) -> str:
     lines.append(f"| Prompt version | {run['prompt_version']} |")
     lines.append(f"| Status | {run['status']} |")
     lines.append(f"| Created | {run['created_at']} |")
-    lines.append(f"| Estimated cost (USD) | {run['total_estimated_cost']} |")
+    lines.append(f"| Estimated generation cost (USD) | {run['total_estimated_cost']} |")
+    if "offline-extractive" in (run["model_name"] or ""):
+        lines.append(
+            "| Generation cost note | Generation executed offline (extractive); "
+            "no generation tokens were billed |"
+        )
+    # Scope the tracked value honestly: it is generation-only. Do not imply it is
+    # total provider spend — embedding/retrieval and optional LLM-judge calls are
+    # not measured, so a total-spend / "$0 spend" claim is never made here.
+    lines.append(
+        "| Cost scope | Estimated generation tokens only — embedding/retrieval and "
+        "optional LLM-judge costs are not tracked |"
+    )
     lines.append("")
 
     # Pass/fail summary
@@ -108,6 +120,11 @@ def render_markdown(report: dict) -> str:
         f"(pass rate {summary['pass_rate'] * 100:.1f}%)"
     )
     lines.append(f"- Failed cases: **{summary['failed_cases']}**")
+    lines.append(
+        "- Known relevant-context recall: "
+        f"**{_fmt(run.get('avg_retrieval_context_recall'))}** "
+        "(n/a when test cases provide no ground-truth context)"
+    )
     lines.append("")
 
     # Averages vs thresholds
@@ -134,6 +151,7 @@ def render_markdown(report: dict) -> str:
                 f"halluc {_fmt(r['hallucination_risk'])}, "
                 f"relevance {_fmt(r['answer_relevance'])}, "
                 f"retrieval {_fmt(r['retrieval_score'])}, "
+                f"known-context recall {_fmt(r.get('retrieval_context_recall'))}, "
                 f"latency {_fmt(r['latency_seconds'])}s"
             )
             lines.append(f"- **Why it failed:** {r['failure_reason']}")

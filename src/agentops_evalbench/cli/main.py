@@ -49,9 +49,9 @@ def _averages_table(run) -> Table:
     table.add_row("Groundedness", _fmt(run.avg_groundedness))
     table.add_row("Hallucination risk", _fmt(run.avg_hallucination_risk))
     table.add_row("Answer relevance", _fmt(run.avg_answer_relevance))
-    table.add_row("Retrieval quality", _fmt(run.avg_retrieval_score))
+    table.add_row("Retrieval relevance proxy", _fmt(run.avg_retrieval_score))
     table.add_row("Latency (s)", _fmt(run.avg_latency_seconds))
-    table.add_row("Est. cost (USD)", f"{run.total_estimated_cost or 0:.6f}")
+    table.add_row("Est. generation cost (USD)", f"{run.total_estimated_cost or 0:.6f}")
     return table
 
 
@@ -69,7 +69,11 @@ def init() -> None:
                 db, DEMO_PROJECT_NAME, "Demo project with bundled sample docs and test set."
             )
         if not services.list_documents(db, demo.id):
-            services.load_sample_documents(db, demo.id)
+            try:
+                services.load_sample_documents(db, demo.id)
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/]")
+                raise typer.Exit(code=1) from exc
         if not services.list_test_cases(db, demo.id):
             services.import_sample_test_cases(db, demo.id)
 
@@ -104,14 +108,18 @@ def run(
             )
             raise typer.Exit(code=1)
         with console.status("Running RAG + evaluation…"):
-            run_obj = services.create_and_run_eval(
-                db,
-                project_id=project_id,
-                run_name=run_name,
-                model_name=model or None,
-                prompt_version=prompt_version,
-                use_llm_judge=judge,
-            )
+            try:
+                run_obj = services.create_and_run_eval(
+                    db,
+                    project_id=project_id,
+                    run_name=run_name,
+                    model_name=model or None,
+                    prompt_version=prompt_version,
+                    use_llm_judge=judge,
+                )
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/]")
+                raise typer.Exit(code=2) from exc
         total, passed, failed = services.run_counts(db, run_obj.id)
         console.print(_averages_table(run_obj))
         style = "green" if failed == 0 else "yellow"
@@ -285,8 +293,10 @@ def gate(
     """CI quality gate: exit non-zero if the run's averages miss the thresholds.
 
     Checks average groundedness (>= --min-score), hallucination risk, retrieval
-    quality, and latency (against the EVAL_* environment thresholds), plus an
-    optional minimum pass-rate. Designed to be called from GitHub Actions.
+    quality, answer relevance, and latency (against the EVAL_* environment
+    thresholds), plus an optional minimum pass-rate (``--min-pass-rate``). Because
+    per-case pass/fail includes answer relevance, the pass-rate floor keeps the
+    gate aligned with the evaluator. Designed to be called from GitHub Actions.
     """
     settings = get_settings()
     min_score = settings.eval_min_groundedness if min_score is None else min_score
@@ -323,6 +333,14 @@ def gate(
                 run_obj.avg_retrieval_score,
                 run_obj.avg_retrieval_score is not None
                 and run_obj.avg_retrieval_score >= settings.eval_min_retrieval_score,
+            ),
+            (
+                # Answer relevance participates in per-case pass/fail, so the gate
+                # enforces it on the average too (kept aligned with check_pass).
+                f"Answer relevance >= {settings.eval_min_answer_relevance:.2f}",
+                run_obj.avg_answer_relevance,
+                run_obj.avg_answer_relevance is not None
+                and run_obj.avg_answer_relevance >= settings.eval_min_answer_relevance,
             ),
             (
                 f"Latency <= {settings.eval_max_latency_seconds:.2f}s",

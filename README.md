@@ -2,7 +2,9 @@
 
 > MCP-powered LLM evaluation and observability platform for testing RAG and agentic AI systems across groundedness, hallucination risk, retrieval quality, latency, and cost.
 
-**AgentOps EvalBench MCP** is a quality-control platform for LLM applications. It helps developers test whether a RAG or agentic AI system is reliable by running evaluation test cases, scoring generated answers, highlighting failed cases, comparing prompt/model versions, and exporting reports.
+**AgentOps EvalBench MCP** is a quality-control platform for LLM applications. It lets developers ingest real TXT, Markdown, and PDF documents, build evaluation test sets, run a RAG pipeline, score generated answers, inspect failed cases, compare prompt/model versions, and export reports. Metrics cover groundedness, hallucination risk, retrieval quality, answer relevance, `retrieval_context_recall`, latency, token usage, and estimated generation cost.
+
+Cost values are **estimated generation-token cost only**, not total provider spend. Offline/extractive generation reports `$0` because no generation tokens are billed; embedding, retrieval, and optional LLM-judge costs are not tracked.
 
 This project focuses on the production layer of AI systems: **evaluation, debugging, observability, and quality gates**.
 
@@ -10,15 +12,16 @@ This project focuses on the production layer of AI systems: **evaluation, debugg
 
 ## Highlights
 
-- RAG evaluation workflow with document loading, retrieval, generation, and scoring
-- Metrics for groundedness, hallucination risk, relevance, retrieval quality, latency, token usage, and estimated cost
+- RAG evaluation workflow with project-scoped document loading, retrieval, generation, and scoring
+- Real TXT, Markdown, and PDF ingestion, plus bundled sample documents
+- Metrics for groundedness, hallucination risk, answer relevance, retrieval quality, `retrieval_context_recall`, latency, token usage, and estimated generation cost
+- Failure-safe, project-isolated corpus reindexing and project-owned run artifacts
+- Strict prompt versions: omitted versions use `v1`; unsupported explicit versions fail clearly
 - Premium Streamlit dashboard for results, failed cases, comparisons, and reports
-- FastAPI backend for projects, test cases, evaluation runs, results, and exports
-- Typer CLI for local developer workflows and CI usage
-- MCP server exposing evaluation tools through a standard tool interface
+- FastAPI backend, Typer CLI, and MCP server sharing the same evaluation core
 - PostgreSQL persistence with Supabase used only as hosted PostgreSQL through `DATABASE_URL`
-- SQLite and offline fallback mode for local demos without keys
-- GitHub Actions quality gate for automated checks
+- SQLite and deterministic offline fallback mode for local demos and CI without keys
+- Offline GitHub Actions regression gate for automated correctness checks
 
 ---
 
@@ -52,32 +55,26 @@ This project focuses on the production layer of AI systems: **evaluation, debugg
 1. Create a project
 2. Load documents or use the included sample documents
 3. Create or import evaluation test cases
-4. Run the RAG pipeline
+4. Run the RAG pipeline with OpenAI or deterministic offline extraction
 5. Retrieve context and generate answers
 6. Score each answer with evaluation metrics
 7. Review failed cases and metric breakdowns
 8. Compare prompt/model versions
 9. Export Markdown or JSON reports
-10. Run the workflow through the dashboard, API, CLI, or MCP tools
+10. Run the workflow through the dashboard, API, CLI, MCP tools, or offline CI gate
 ```
 
-Each evaluation run stores the question, retrieved context, generated answer, expected answer, metric scores, latency, token usage, estimated cost, prompt version, model configuration, pass/fail status, and failure reason.
+Each evaluation run stores the question, retrieved context, generated answer, expected answer, metric scores, latency, token usage, estimated generation cost, prompt version, model configuration, pass/fail status, and failure reason.
 
 ---
 
 ## Results
 
-AgentOps EvalBench MCP was validated with both software tests and a small human-labeled evaluator study.
+AgentOps EvalBench MCP includes automated correctness checks and a focused human-labeled evaluator study.
 
 ### Software Validation
 
-| Check | Result |
-|---|---:|
-| Automated tests | 31 passed |
-| CLI smoke test | Passed |
-| FastAPI smoke test | Passed |
-| Streamlit dashboard smoke test | Passed |
-| Sample evaluation suite | 8 cases |
+The repository's current correctness checks are the complete Pytest suite, Ruff, Black, and the deterministic offline CI regression gate described below. Exact test counts are intentionally not hard-coded here so this section does not become stale as coverage grows.
 
 ### Evaluator Validation
 
@@ -98,6 +95,7 @@ The validation can be reproduced with:
 
 ```bash
 python -m agentops_evalbench.evaluation.validation
+```
 
 ## Architecture
 
@@ -148,6 +146,21 @@ python -m agentops_evalbench.evaluation.validation
 | Testing | Pytest, HTTPX |
 | Code Quality | Ruff, Black |
 | DevOps | Docker, Docker Compose, GitHub Actions |
+
+## Features
+
+- **Document ingestion** — project-scoped TXT, Markdown, and PDF uploads plus bundled samples. Extracted text is persisted so indexes can be rebuilt after restart.
+- **Test set manager** — questions, expected answers, ground-truth context.
+- **RAG runner** — OpenAI embeddings and generation when configured, with ChromaDB retrieval and deterministic offline fallbacks.
+- **Evaluation engine** — groundedness, hallucination risk, answer relevance, retrieval relevance proxy, `retrieval_context_recall`, latency, token usage, and estimated generation cost. Cost covers generation tokens only; embedding, retrieval, and judge costs are not tracked.
+- **Corpus isolation** — one deterministic Chroma collection per project; reindexing one project cannot reset another project.
+- **Strict prompt versions** — omitted versions use `v1`; unsupported explicit versions fail instead of silently falling back.
+- **Thresholds & pass/fail** — configurable via environment variables.
+- **Persistence** — projects, documents, test cases, runs, results, and trace logs in PostgreSQL or SQLite.
+- **Run isolation** — run details, results, failed cases, traces, and exports validate project ownership.
+- **Four interfaces** — FastAPI, Streamlit, CLI, and MCP tools sharing one core.
+- **Reports** — Markdown and JSON exports with a pass/fail summary and recommendations.
+- **CI quality gate** — GitHub Actions runs an offline deterministic regression gate and fails when quality drops below its checked thresholds.
 
 ---
 
@@ -274,6 +287,20 @@ http://127.0.0.1:8000/health
 http://127.0.0.1:8000/meta
 ```
 
+Upload a real project document with multipart form data:
+
+```bash
+curl -F "file=@./guide.md" http://localhost:8000/projects/1/documents
+```
+
+TXT and Markdown must be UTF-8; PDFs are parsed with PyPDF. The database stores extracted text (not the original binary), which is sufficient for deterministic restart/reindex behavior in the current text-only RAG architecture. Each evaluation reads only its project's persisted corpus. When a test case supplies `ground_truth_context`, the evaluator reports the separate `retrieval_context_recall` metric; the existing retrieval score remains a question/reference-answer relevance proxy.
+
+Uploads are bounded to a 10 MiB body at the application layer: an oversized `Content-Length` is rejected up front, and the endpoint reads at most 10 MiB (+1) before returning `413`. Hard, streaming-level ingress limiting belongs at the reverse proxy / hosting platform in production (this app does not add custom ASGI middleware for it).
+
+**Corpus rebuilds are failure-safe and project-isolated.** Each project's Chroma corpus is content-addressed, so re-indexing after a document change builds and verifies the replacement *before* it becomes active — a failed embed/index leaves the previous corpus usable, and one project's rebuild can never touch another's. A document with no stored persisted content (e.g. a legacy row from before extracted text was persisted) is never silently dropped: indexing/evaluation fails clearly and names the affected documents so they can be re-uploaded.
+
+**Run artifacts are project-scoped.** Run detail, results, failed cases, traces, and exports are served from `GET /projects/{project_id}/eval-runs/{run_id}/…` and validate that the run belongs to the project (a cross-project request returns `404`). The MCP `export_report` / `get_failed_cases` tools likewise require and validate `project_id`.
+
 ---
 
 ## Running the Dashboard
@@ -351,13 +378,17 @@ Example MCP server config:
 | `POST /projects` | Create project |
 | `GET /projects` | List projects |
 | `POST /projects/{project_id}/documents/load-sample` | Load sample documents |
+| `POST /projects/{project_id}/documents` | Upload a TXT, Markdown, or PDF document |
+| `GET /projects/{project_id}/documents` | List project documents |
+| `POST /projects/{project_id}/documents/reindex` | Rebuild the project corpus |
 | `POST /projects/{project_id}/test-cases` | Create test case |
 | `GET /projects/{project_id}/test-cases` | List test cases |
 | `POST /projects/{project_id}/eval-runs` | Run evaluation |
-| `GET /eval-runs/{run_id}` | Get run summary |
-| `GET /eval-runs/{run_id}/results` | Get detailed results |
-| `GET /eval-runs/{run_id}/failed-cases` | Get failed cases |
-| `GET /eval-runs/{run_id}/export` | Export report |
+| `GET /projects/{project_id}/eval-runs/{run_id}` | Get an owned run summary |
+| `GET /projects/{project_id}/eval-runs/{run_id}/results` | Get owned run results |
+| `GET /projects/{project_id}/eval-runs/{run_id}/failed-cases` | Get owned failed cases |
+| `GET /projects/{project_id}/eval-runs/{run_id}/traces` | Get owned run traces |
+| `GET /projects/{project_id}/eval-runs/{run_id}/export` | Export an owned run report |
 | `POST /eval-runs/compare` | Compare runs |
 
 ---
@@ -370,23 +401,34 @@ ruff check .
 black --check .
 ```
 
-Current validation:
+## Evaluator Validation
 
-```text
-31 passed
-ruff clean
-black clean
+A 40-example human-labeled validation set lives at `data/sample_evals/evaluator_validation_set.json`. It covers grounded answers, hallucinated answers, partially grounded answers, irrelevant answers, and weak-retrieval cases.
+
+```bash
+python -m agentops_evalbench.evaluation.validation
+# or through the Typer CLI
+agentops-eval evaluator-validation
 ```
 
----
+The study reports 87.5% pass/fail agreement, 90.0% groundedness agreement, 1.000 hallucination precision, 0.882 recall, and 0.938 F1. The runner exports `data/reports/evaluator_validation_results.md` and `data/reports/evaluator_validation_results.json`. For isolated validation without loading local dotenv files, set `AGENTOPS_EVALBENCH_DISABLE_DOTENV=true` before running the command.
 
 ## GitHub Actions Quality Gate
 
-The repository includes a lightweight CI workflow that installs dependencies, runs tests, and runs a sample evaluation gate.
+[.github/workflows/eval-gate.yml](.github/workflows/eval-gate.yml) installs dependencies, runs Ruff, Black, the complete test suite, and an evaluation gate on sample data. It explicitly disables dotenv loading and clears live credentials:
 
-```text
-.github/workflows/eval-gate.yml
+```yaml
+env:
+  AGENTOPS_EVALBENCH_DISABLE_DOTENV: "true"
+  OPENAI_API_KEY: ""
+  DATABASE_URL: sqlite:///./data/ci.db
 ```
+
+This is an **offline, deterministic regression gate** — a plumbing and quality tripwire for CI, not a measurement of production LLM quality. It checks average groundedness, hallucination risk, retrieval score, answer relevance, and latency, plus a **minimum pass-rate** floor (`--min-pass-rate 0.50`).
+
+The bundled 8-case suite is grounded and answerable, but CI runs fully offline. Its deterministic extractive generator returns correct-but-lexically-divergent answers, so the term-overlap answer-relevance and retrieval proxies produce a reproducible 4/8 pass baseline while every checked average remains above threshold. A real regression trips an average and/or drops the pass rate below `0.50`. This baseline is not a claim that a 50% pass rate reflects production quality.
+
+For evidence of **evaluator quality**, rely on the separate 40-example human-labeled study above. That benchmark measures agreement with human review; the CI gate guards against regressions in the offline pipeline.
 
 ---
 

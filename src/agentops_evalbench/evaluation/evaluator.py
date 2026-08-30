@@ -21,7 +21,7 @@ from typing import Any
 
 from ..config import get_settings
 from ..rag.document_loader import preview
-from ..rag.rag_pipeline import RAGPipeline
+from ..rag.rag_pipeline import RAGPipeline, validate_prompt_version
 from . import metrics
 from .cost_tracker import estimate_cost
 
@@ -59,9 +59,11 @@ class EvaluatedResult:
     hallucination_risk: float
     answer_relevance: float
     retrieval_score: float
+    retrieval_context_recall: float | None
     latency_seconds: float
     token_usage: dict
     estimated_cost: float
+    used_openai: bool
     passed: bool
     failure_reason: str | None = None
     test_case_id: int | None = None
@@ -86,6 +88,7 @@ class RunEvaluation:
     aggregate: dict
     model_name: str
     backend: str
+    prompt_version: str
     method: str = "custom"
     extras: dict = field(default_factory=dict)
 
@@ -140,9 +143,11 @@ def evaluate_single(
     token_usage: dict,
     model_name: str,
     expected_answer: str | None = None,
+    ground_truth_context: str | None = None,
     thresholds: EvalThresholds | None = None,
     use_llm_judge: bool = False,
     test_case_id: int | None = None,
+    used_openai: bool = True,
 ) -> EvaluatedResult:
     """Score one answer and apply the pass/fail thresholds."""
     thresholds = thresholds or EvalThresholds.from_settings()
@@ -153,8 +158,10 @@ def evaluate_single(
         expected_answer=expected_answer,
         use_llm_judge=use_llm_judge,
         model=model_name,
+        ground_truth_context=ground_truth_context,
     )
-    cost = estimate_cost(token_usage, model_name)
+    # Token estimates remain useful offline, but no paid inference occurred.
+    cost = estimate_cost(token_usage, model_name) if used_openai else 0.0
     passed, reason = check_pass(
         groundedness=scores.groundedness,
         hallucination_risk=scores.hallucination_risk,
@@ -171,9 +178,11 @@ def evaluate_single(
         hallucination_risk=scores.hallucination_risk,
         answer_relevance=scores.answer_relevance,
         retrieval_score=scores.retrieval_score,
+        retrieval_context_recall=scores.retrieval_context_recall,
         latency_seconds=round(latency_seconds, 4),
         token_usage=token_usage,
         estimated_cost=cost,
+        used_openai=used_openai,
         passed=passed,
         failure_reason=reason,
         test_case_id=test_case_id,
@@ -192,12 +201,17 @@ def aggregate_results(results: list[EvaluatedResult]) -> dict:
             "avg_hallucination_risk": None,
             "avg_answer_relevance": None,
             "avg_retrieval_score": None,
+            "avg_retrieval_context_recall": None,
             "avg_latency_seconds": None,
             "total_estimated_cost": 0.0,
         }
 
     def _avg(attr: str) -> float:
         return round(sum(getattr(r, attr) for r in results) / n, 4)
+
+    context_recalls = [
+        r.retrieval_context_recall for r in results if r.retrieval_context_recall is not None
+    ]
 
     passed = sum(1 for r in results if r.passed)
     return {
@@ -208,6 +222,9 @@ def aggregate_results(results: list[EvaluatedResult]) -> dict:
         "avg_hallucination_risk": _avg("hallucination_risk"),
         "avg_answer_relevance": _avg("answer_relevance"),
         "avg_retrieval_score": _avg("retrieval_score"),
+        "avg_retrieval_context_recall": (
+            round(sum(context_recalls) / len(context_recalls), 4) if context_recalls else None
+        ),
         "avg_latency_seconds": _avg("latency_seconds"),
         "total_estimated_cost": round(sum(r.estimated_cost for r in results), 8),
     }
@@ -228,6 +245,7 @@ def run_evaluation(
     ``question`` and optionally ``expected_answer``). A pipeline is built from
     the sample docs when one is not supplied.
     """
+    prompt_version = validate_prompt_version(prompt_version)
     thresholds = thresholds or EvalThresholds.from_settings()
     if pipeline is None:
         if docs_directory:
@@ -242,6 +260,7 @@ def run_evaluation(
     for tc in test_cases:
         question = _tc_field(tc, "question")
         expected = _tc_field(tc, "expected_answer")
+        ground_truth_context = _tc_field(tc, "ground_truth_context")
         tc_id = _tc_field(tc, "id")
 
         rag = pipeline.answer(question, prompt_version=prompt_version)
@@ -253,9 +272,11 @@ def run_evaluation(
             token_usage=rag.token_usage,
             model_name=rag.model_name,
             expected_answer=expected,
+            ground_truth_context=ground_truth_context,
             thresholds=thresholds,
             use_llm_judge=use_llm_judge,
             test_case_id=tc_id,
+            used_openai=rag.used_openai,
         )
         results.append(result)
 
@@ -272,6 +293,8 @@ def run_evaluation(
                     "used_openai": rag.used_openai,
                     "backend": pipeline.vector_store.backend,
                     "passed": result.passed,
+                    "prompt_version": rag.prompt_version,
+                    "retrieval_context_recall": result.retrieval_context_recall,
                 },
             )
         )
@@ -286,11 +309,24 @@ def run_evaluation(
         )
     )
 
+    execution_modes = {result.used_openai for result in results}
+    if execution_modes == {True}:
+        executed_model = pipeline.model_name
+        execution_mode = "openai"
+    elif execution_modes == {False} or not execution_modes:
+        executed_model = f"{pipeline.model_name} (offline-extractive)"
+        execution_mode = "offline-extractive"
+    else:
+        executed_model = f"{pipeline.model_name} (mixed live/offline fallback)"
+        execution_mode = "mixed"
+
     return RunEvaluation(
         results=results,
         traces=traces,
         aggregate=aggregate,
-        model_name=pipeline.model_name,
+        model_name=executed_model,
         backend=pipeline.vector_store.backend,
+        prompt_version=prompt_version,
         method=method,
+        extras={"execution_mode": execution_mode},
     )

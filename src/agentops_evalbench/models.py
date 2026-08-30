@@ -69,6 +69,8 @@ class Document(Base):
     filename: Mapped[str] = mapped_column(String(512), nullable=False)
     source_type: Mapped[str] = mapped_column(String(50), default="text")  # text|markdown|pdf
     content_preview: Mapped[str | None] = mapped_column(Text, default=None)
+    # Persist extracted source text so restart/reindex never depends on an upload temp file.
+    content: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     project: Mapped[Project] = relationship(back_populates="documents")
@@ -116,6 +118,7 @@ class EvalRun(Base):
     avg_hallucination_risk: Mapped[float | None] = mapped_column(Float, default=None)
     avg_answer_relevance: Mapped[float | None] = mapped_column(Float, default=None)
     avg_retrieval_score: Mapped[float | None] = mapped_column(Float, default=None)
+    avg_retrieval_context_recall: Mapped[float | None] = mapped_column(Float, default=None)
     avg_latency_seconds: Mapped[float | None] = mapped_column(Float, default=None)
     total_estimated_cost: Mapped[float | None] = mapped_column(Float, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
@@ -152,6 +155,7 @@ class EvalResult(Base):
     hallucination_risk: Mapped[float | None] = mapped_column(Float, default=None)
     answer_relevance: Mapped[float | None] = mapped_column(Float, default=None)
     retrieval_score: Mapped[float | None] = mapped_column(Float, default=None)
+    retrieval_context_recall: Mapped[float | None] = mapped_column(Float, default=None)
     latency_seconds: Mapped[float | None] = mapped_column(Float, default=None)
     # token_usage stored as JSON: {"prompt": int, "completion": int, "total": int}
     token_usage: Mapped[dict | None] = mapped_column(JSON, default=None)

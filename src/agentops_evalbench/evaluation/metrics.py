@@ -19,6 +19,8 @@ Metric definitions
 * **answer_relevance**   — how directly the answer addresses the question.
 * **retrieval_score**    — whether the retrieved context contains the key terms
                             needed to answer (question + expected answer).
+* **retrieval_context_recall** — coverage of known relevant context terms;
+                                 ``None`` when no retrieval ground truth exists.
 """
 
 from __future__ import annotations
@@ -227,6 +229,21 @@ def retrieval_quality_score(
     return round(_overlap(key_terms, context_tokens), 4)
 
 
+def retrieval_context_recall_score(context: str, ground_truth_context: str | None) -> float | None:
+    """Return relevant-context token recall, or ``None`` without ground truth.
+
+    This is deliberately separate from ``retrieval_quality_score``: the latter
+    is a question/reference-answer relevance proxy, while this metric measures
+    retrieval success against explicitly known relevant source context.
+    """
+    if ground_truth_context is None or not ground_truth_context.strip():
+        return None
+    relevant_tokens = _content_tokens(ground_truth_context)
+    if not relevant_tokens:
+        return None
+    return round(_overlap(relevant_tokens, _content_tokens(context)), 4)
+
+
 # --------------------------------------------------------------------------- #
 # Result container
 # --------------------------------------------------------------------------- #
@@ -238,20 +255,26 @@ class MetricScores:
     hallucination_risk: float
     answer_relevance: float
     retrieval_score: float
+    retrieval_context_recall: float | None = None
     method: str = "custom"  # "custom" or "llm"
 
-    def as_dict(self) -> dict[str, float | str]:
+    def as_dict(self) -> dict[str, float | str | None]:
         return {
             "groundedness": self.groundedness,
             "hallucination_risk": self.hallucination_risk,
             "answer_relevance": self.answer_relevance,
             "retrieval_score": self.retrieval_score,
+            "retrieval_context_recall": self.retrieval_context_recall,
             "method": self.method,
         }
 
 
 def custom_scores(
-    question: str, answer: str, context: str, expected_answer: str | None = None
+    question: str,
+    answer: str,
+    context: str,
+    expected_answer: str | None = None,
+    ground_truth_context: str | None = None,
 ) -> MetricScores:
     """Compute all four metrics with the dependency-free custom evaluators."""
     return MetricScores(
@@ -259,6 +282,7 @@ def custom_scores(
         hallucination_risk=hallucination_risk_score(answer, context),
         answer_relevance=answer_relevance_score(question, answer),
         retrieval_score=retrieval_quality_score(question, context, expected_answer),
+        retrieval_context_recall=retrieval_context_recall_score(context, ground_truth_context),
         method="custom",
     )
 
@@ -283,13 +307,14 @@ def llm_judge_scores(
     context: str,
     expected_answer: str | None = None,
     model: str | None = None,
+    ground_truth_context: str | None = None,
 ) -> MetricScores:
     """Score with an OpenAI judge. Returns custom scores if OpenAI is unavailable."""
     from ..config import get_settings
 
     settings = get_settings()
     if not settings.has_openai_key:
-        return custom_scores(question, answer, context, expected_answer)
+        return custom_scores(question, answer, context, expected_answer, ground_truth_context)
     try:
         from openai import OpenAI
 
@@ -317,17 +342,18 @@ def llm_judge_scores(
             except (TypeError, ValueError):
                 return default
 
-        fallback = custom_scores(question, answer, context, expected_answer)
+        fallback = custom_scores(question, answer, context, expected_answer, ground_truth_context)
         return MetricScores(
             groundedness=_clip(data.get("groundedness"), fallback.groundedness),
             hallucination_risk=_clip(data.get("hallucination_risk"), fallback.hallucination_risk),
             answer_relevance=_clip(data.get("answer_relevance"), fallback.answer_relevance),
             retrieval_score=_clip(data.get("retrieval_score"), fallback.retrieval_score),
+            retrieval_context_recall=fallback.retrieval_context_recall,
             method="llm",
         )
     except Exception:
         # Any failure (network/quota/parse) -> deterministic custom scores.
-        return custom_scores(question, answer, context, expected_answer)
+        return custom_scores(question, answer, context, expected_answer, ground_truth_context)
 
 
 def score_answer(
@@ -337,8 +363,16 @@ def score_answer(
     expected_answer: str | None = None,
     use_llm_judge: bool = False,
     model: str | None = None,
+    ground_truth_context: str | None = None,
 ) -> MetricScores:
     """Public entry point: score one answer, LLM judge optional (custom default)."""
     if use_llm_judge:
-        return llm_judge_scores(question, answer, context, expected_answer, model)
-    return custom_scores(question, answer, context, expected_answer)
+        return llm_judge_scores(
+            question,
+            answer,
+            context,
+            expected_answer,
+            model,
+            ground_truth_context,
+        )
+    return custom_scores(question, answer, context, expected_answer, ground_truth_context)

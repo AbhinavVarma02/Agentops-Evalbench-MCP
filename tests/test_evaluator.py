@@ -52,6 +52,8 @@ def test_run_evaluation_offline_over_sample_cases():
     run = run_evaluation(test_cases)  # builds a pipeline from the sample docs
     assert run.method == "custom"  # no OpenAI key in tests
     assert run.aggregate["total_cases"] == 2
+    assert run.aggregate["total_estimated_cost"] == 0.0
+    assert run.model_name.endswith("(offline-extractive)")
     assert len(run.results) == 2
     # A per-case trace plus the run-level summary trace.
     assert run.traces[-1].step_name == "evaluation_summary"
@@ -61,3 +63,19 @@ def test_aggregate_of_empty_results():
     agg = aggregate_results([])
     assert agg["total_cases"] == 0
     assert agg["total_estimated_cost"] == 0.0
+
+
+def test_offline_cost_is_zero_but_live_estimate_remains_available():
+    kwargs = {
+        "question": "What is the threshold?",
+        "generated_answer": "The threshold is 0.80.",
+        "retrieved_context": "The threshold is 0.80.",
+        "latency_seconds": 0.1,
+        "token_usage": {"prompt": 1000, "completion": 500, "total": 1500},
+        "model_name": "gpt-4o-mini",
+        "thresholds": THRESHOLDS,
+    }
+    offline = evaluate_single(**kwargs, used_openai=False)
+    live = evaluate_single(**kwargs, used_openai=True)
+    assert offline.estimated_cost == 0.0
+    assert live.estimated_cost > 0.0

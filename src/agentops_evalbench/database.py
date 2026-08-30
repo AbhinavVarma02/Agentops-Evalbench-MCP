@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import get_settings
@@ -73,12 +73,37 @@ def init_db() -> None:
     from . import models  # noqa: F401  (registers models on Base.metadata)
 
     Base.metadata.create_all(bind=engine)
+    _apply_additive_schema_migrations()
+
+
+def _apply_additive_schema_migrations() -> None:
+    """Add backward-compatible columns needed by the current zero-config schema.
+
+    The project historically used ``create_all`` without Alembic migrations.
+    These nullable additions preserve existing SQLite/Postgres databases while
+    fresh installations receive the complete schema directly from the models.
+    """
+    additions = {
+        "documents": {"content": "TEXT"},
+        "eval_results": {"retrieval_context_recall": "FLOAT"},
+        "eval_runs": {"avg_retrieval_context_recall": "FLOAT"},
+    }
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table_name, columns in additions.items():
+            if table_name not in existing_tables:
+                continue
+            existing_columns = {column["name"] for column in inspector.get_columns(table_name)}
+            for column_name, sql_type in columns.items():
+                if column_name not in existing_columns:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {sql_type}")
+                    )
 
 
 def db_health() -> bool:
     """Return True if a trivial query succeeds against the database."""
-    from sqlalchemy import text
-
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))

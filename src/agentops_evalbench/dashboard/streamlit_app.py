@@ -308,19 +308,20 @@ def fetch_eval_runs(base_url: str, project_id: int):
     return ApiClient(base_url).get(f"/projects/{project_id}/eval-runs")
 
 
+# Run-scoped reads go through the project-scoped, ownership-enforced routes.
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def fetch_run_detail(base_url: str, run_id: int):
-    return ApiClient(base_url).get(f"/eval-runs/{run_id}")
-
-
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def fetch_run_results(base_url: str, run_id: int):
-    return ApiClient(base_url).get(f"/eval-runs/{run_id}/results")
+def fetch_run_detail(base_url: str, project_id: int, run_id: int):
+    return ApiClient(base_url).get(f"/projects/{project_id}/eval-runs/{run_id}")
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def fetch_failed_cases(base_url: str, run_id: int):
-    return ApiClient(base_url).get(f"/eval-runs/{run_id}/failed-cases")
+def fetch_run_results(base_url: str, project_id: int, run_id: int):
+    return ApiClient(base_url).get(f"/projects/{project_id}/eval-runs/{run_id}/results")
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def fetch_failed_cases(base_url: str, project_id: int, run_id: int):
+    return ApiClient(base_url).get(f"/projects/{project_id}/eval-runs/{run_id}/failed-cases")
 
 
 def clear_cache() -> None:
@@ -511,7 +512,7 @@ def page_home() -> None:
     st.markdown("### Quickstart")
     st.markdown(
         "1. **Projects** → create a project\n"
-        "2. **Load Sample Documents** → index the bundled docs\n"
+        "2. **Project Documents** → upload TXT/Markdown/PDF or load the demo corpus\n"
         "3. **Create Test Cases** → import the sample test set\n"
         "4. **Run Evaluation** → score answers against thresholds\n"
         "5. **Results / Failed Cases / Compare / Export** → analyze and report"
@@ -557,12 +558,26 @@ def page_projects() -> None:
 
 
 def page_load_docs() -> None:
-    page_header("📄 Load Sample Documents", "Index the bundled sample corpus for a project.")
+    page_header("📄 Project Documents", "Upload TXT, Markdown, or PDF files for this project.")
     require_online()
     project = pick_project()
     if not project:
         return
-    if st.button("Load bundled sample documents", type="primary"):
+    uploaded = st.file_uploader("Upload a document", type=["txt", "md", "pdf"])
+    if uploaded is not None and st.button("Upload and index", type="primary"):
+        with st.spinner("Parsing, persisting, and indexing the document…"):
+            ok, data = get_client().post(
+                f"/projects/{project['id']}/documents",
+                files={"file": (uploaded.name, uploaded.getvalue(), uploaded.type)},
+            )
+        if ok:
+            clear_cache()
+            st.success(f"✅ Uploaded {uploaded.name} → {data['chunks_indexed']} corpus chunks")
+        else:
+            st.error(data["error"])
+
+    st.markdown("#### Demo corpus")
+    if st.button("Load bundled sample documents"):
         with st.spinner("Loading and indexing sample documents…"):
             ok, data = get_client().post(f"/projects/{project['id']}/documents/load-sample")
         if ok:
@@ -574,6 +589,11 @@ def page_load_docs() -> None:
             st.dataframe(pd.DataFrame(data["documents"]), use_container_width=True, hide_index=True)
         else:
             st.error(data["error"])
+
+    ok, documents = get_client().get(f"/projects/{project['id']}/documents")
+    if ok and documents:
+        st.markdown("#### Persisted sources")
+        st.dataframe(pd.DataFrame(documents), use_container_width=True, hide_index=True)
 
 
 def page_test_cases() -> None:
@@ -600,8 +620,13 @@ def page_test_cases() -> None:
             st.markdown("#### Add a test case")
             q = st.text_input("Question")
             exp = st.text_input("Expected answer (optional)")
+            gt = st.text_area("Relevant source context (optional)")
             if st.form_submit_button("Add test case", type="primary") and q.strip():
-                payload = {"question": q, "expected_answer": exp or None}
+                payload = {
+                    "question": q,
+                    "expected_answer": exp or None,
+                    "ground_truth_context": gt or None,
+                }
                 ok, data = get_client().post(f"/projects/{pid}/test-cases", json=payload)
                 if ok:
                     clear_cache()
@@ -663,10 +688,14 @@ def page_run() -> None:
                     "value": _fmt(run["avg_hallucination_risk"]),
                     "tone": "info",
                 },
-                {"label": "Retrieval", "value": _fmt(run["avg_retrieval_score"]), "tone": "info"},
                 {
-                    "label": "Cost (USD)",
-                    "value": f"${run['total_estimated_cost']:.5f}",
+                    "label": "Retrieval proxy",
+                    "value": _fmt(run["avg_retrieval_score"]),
+                    "tone": "info",
+                },
+                {
+                    "label": "Est. generation cost",
+                    "value": _fmt_cost(run["total_estimated_cost"]),
                     "tone": "info",
                 },
             ]
@@ -686,7 +715,7 @@ def page_results() -> None:
         return
 
     with st.spinner("Loading evaluation results…"):
-        ok, detail = fetch_run_detail(get_base_url(), run["id"])
+        ok, detail = fetch_run_detail(get_base_url(), project["id"], run["id"])
     if not ok:
         st.error(detail["error"])
         return
@@ -723,7 +752,7 @@ def page_results() -> None:
                 ),
             },
             {
-                "label": "Retrieval",
+                "label": "Retrieval proxy",
                 "value": _fmt(detail["avg_retrieval_score"]),
                 "sub": "higher is better",
                 "tone": _score_tone(
@@ -734,6 +763,12 @@ def page_results() -> None:
                 "label": "Avg latency",
                 "value": _fmt_secs(detail["avg_latency_seconds"]),
                 "sub": "per case",
+                "tone": "info",
+            },
+            {
+                "label": "Known-context recall",
+                "value": _fmt(detail.get("avg_retrieval_context_recall")),
+                "sub": "n/a without ground truth",
                 "tone": "info",
             },
         ]
@@ -749,7 +784,7 @@ def page_results() -> None:
                 thresholds.get("min_answer_relevance"),
             ),
             (
-                "Retrieval quality",
+                "Retrieval relevance proxy",
                 detail["avg_retrieval_score"],
                 thresholds.get("min_retrieval_score"),
             ),
@@ -782,7 +817,7 @@ def page_results() -> None:
         st.plotly_chart(fig, use_container_width=True)
 
     st.markdown("#### Per-case results")
-    ok, results = fetch_run_results(get_base_url(), run["id"])
+    ok, results = fetch_run_results(get_base_url(), project["id"], run["id"])
     if ok and results:
         rdf = pd.DataFrame(results)
         rdf["Status"] = rdf["passed"].map(lambda p: "✅ PASS" if p else "❌ FAIL")
@@ -794,6 +829,7 @@ def page_results() -> None:
                 "hallucination_risk",
                 "answer_relevance",
                 "retrieval_score",
+                "retrieval_context_recall",
                 "latency_seconds",
                 "estimated_cost",
             ]
@@ -808,9 +844,14 @@ def page_results() -> None:
                 "groundedness": st.column_config.NumberColumn("Grounded", format="%.2f"),
                 "hallucination_risk": st.column_config.NumberColumn("Halluc.", format="%.2f"),
                 "answer_relevance": st.column_config.NumberColumn("Relevance", format="%.2f"),
-                "retrieval_score": st.column_config.NumberColumn("Retrieval", format="%.2f"),
+                "retrieval_score": st.column_config.NumberColumn("Retrieval proxy", format="%.2f"),
+                "retrieval_context_recall": st.column_config.NumberColumn(
+                    "Known-context recall", format="%.2f"
+                ),
                 "latency_seconds": st.column_config.NumberColumn("Latency (s)", format="%.2f"),
-                "estimated_cost": st.column_config.NumberColumn("Cost ($)", format="%.5f"),
+                "estimated_cost": st.column_config.NumberColumn(
+                    "Est. generation cost ($)", format="%.5f"
+                ),
             },
         )
     else:
@@ -827,7 +868,7 @@ def page_failed() -> None:
     if not run:
         return
     with st.spinner("Loading failed cases…"):
-        ok, failed = fetch_failed_cases(get_base_url(), run["id"])
+        ok, failed = fetch_failed_cases(get_base_url(), project["id"], run["id"])
     if not ok:
         st.error(failed["error"])
         return
@@ -921,7 +962,9 @@ def page_export() -> None:
     # Export is an on-demand action — run on click with a spinner, never cached.
     if st.button("Generate report", type="primary"):
         with st.spinner("Building report…"):
-            ok, data = get_client().get(f"/eval-runs/{run['id']}/export", params={"format": fmt})
+            ok, data = get_client().get(
+                f"/projects/{project['id']}/eval-runs/{run['id']}/export", params={"format": fmt}
+            )
         if not ok:
             st.error(data["error"])
             return
@@ -950,10 +993,16 @@ def _fmt_secs(v) -> str:
     return "n/a" if v is None else f"{v:.2f}s"
 
 
+def _fmt_cost(v) -> str:
+    # A zero-case (empty) run leaves cost unavailable (None) — render n/a, not $0,
+    # and never format None as a float.
+    return "n/a" if v is None else f"${v:.5f}"
+
+
 PAGES = {
     "Home": page_home,
     "Projects": page_projects,
-    "Load Sample Documents": page_load_docs,
+    "Project Documents": page_load_docs,
     "Create Test Cases": page_test_cases,
     "Run Evaluation": page_run,
     "Results Dashboard": page_results,

@@ -22,6 +22,9 @@ from .config import PROJECT_ROOT, get_settings
 from .evaluation.evaluator import EvalThresholds, run_evaluation
 from .models import Document, EvalResult, EvalRun, Project, TestCase, TraceLog
 from .rag import document_loader
+from .rag.document_loader import Chunk, LoadedDocument
+from .rag.rag_pipeline import RAGPipeline, validate_prompt_version
+from .rag.vector_store import collection_name_for_project
 
 SAMPLE_TESTSET_PATH = PROJECT_ROOT / "data" / "sample_evals" / "sample_testset.json"
 
@@ -32,6 +35,7 @@ _COMPARE_METRICS: list[tuple[str, bool]] = [
     ("avg_groundedness", True),
     ("avg_answer_relevance", True),
     ("avg_retrieval_score", True),
+    ("avg_retrieval_context_recall", True),
     ("avg_hallucination_risk", False),
     ("avg_latency_seconds", False),
     ("total_estimated_cost", False),
@@ -60,27 +64,139 @@ def get_project(db: Session, project_id: int) -> Project | None:
 # --------------------------------------------------------------------------- #
 # Documents
 # --------------------------------------------------------------------------- #
+def _upsert_document(db: Session, project_id: int, loaded: LoadedDocument) -> Document:
+    """Create or replace one logical source file within a single project."""
+    row = db.scalar(
+        select(Document).where(
+            Document.project_id == project_id, Document.filename == loaded.filename
+        )
+    )
+    if row is None:
+        row = Document(project_id=project_id, filename=loaded.filename)
+        db.add(row)
+    row.source_type = loaded.source_type
+    row.content = loaded.text
+    row.content_preview = document_loader.preview(loaded.text)
+    return row
+
+
+def _project_chunks(db: Session, project_id: int) -> list[Chunk]:
+    """Return the corpus chunks for a project, failing on any unusable document.
+
+    Every persisted document is expected to belong to the active corpus. If any
+    document has NULL/empty/whitespace-only content (e.g. a legacy row created
+    before extracted text was persisted), the corpus would be silently incomplete
+    — so we fail clearly and name the affected documents rather than omitting them.
+    """
+    documents = list_documents(db, project_id)
+    missing = [d for d in documents if not (d.content and d.content.strip())]
+    if missing:
+        identifiers = ", ".join(f"{d.id}:{d.filename}" for d in missing)
+        raise ValueError(
+            f"Project {project_id} has documents without stored content that must be "
+            f"re-uploaded before indexing/evaluation: {identifiers}"
+        )
+    chunks: list[Chunk] = []
+    for document in documents:
+        for index, text in enumerate(document_loader.chunk_text(document.content)):
+            chunks.append(
+                Chunk(source=f"{document.id}:{document.filename}", index=index, text=text)
+            )
+    return chunks
+
+
+def _build_project_index(
+    db: Session, project_id: int, model_name: str | None = None
+) -> tuple[RAGPipeline, int]:
+    """Build (or reuse) the failure-safe index for a project's persisted corpus.
+
+    Raises before building an incomplete corpus. On the ChromaDB backend the
+    replacement is content-addressed, so a failed embed/insert never destroys the
+    previously active corpus. Callers finalize DB persistence only after this
+    returns, then prune superseded corpus versions.
+    """
+    chunks = _project_chunks(db, project_id)
+    if not chunks:
+        raise ValueError(
+            f"Project {project_id} has no persisted document content; upload or reload documents."
+        )
+    pipeline = RAGPipeline.from_chunks(
+        chunks,
+        collection_name=collection_name_for_project(project_id),
+        model_name=model_name,
+    )
+    return pipeline, len(chunks)
+
+
+def build_project_pipeline(
+    db: Session, project_id: int, model_name: str | None = None
+) -> RAGPipeline:
+    """Build/reuse the index backed only by one project's persisted corpus."""
+    if get_project(db, project_id) is None:
+        raise ValueError(f"Project {project_id} not found")
+    pipeline, _chunks = _build_project_index(db, project_id, model_name)
+    pipeline.vector_store.prune_other_versions()
+    return pipeline
+
+
+def reindex_project_documents(db: Session, project_id: int) -> tuple[int, str]:
+    """Rebuild only one project's corpus index and return chunk count/backend."""
+    pipeline, chunk_count = _build_project_index(db, project_id)
+    pipeline.vector_store.prune_other_versions()
+    return chunk_count, pipeline.vector_store.backend
+
+
+def ingest_document(
+    db: Session, project_id: int, filename: str, content: bytes
+) -> tuple[Document, int]:
+    """Parse, persist, and project-scope one uploaded document.
+
+    Atomicity: the document change is staged (flushed, not committed) and the
+    replacement index is built + verified *before* the DB is committed. If indexing
+    fails, the DB rolls back and the previously active corpus stays usable, so the
+    database and the active index never disagree.
+    """
+    if get_project(db, project_id) is None:
+        raise ValueError(f"Project {project_id} not found")
+    loaded = document_loader.load_document_bytes(filename, content)
+    row = _upsert_document(db, project_id, loaded)
+    db.flush()  # visible to _project_chunks; not yet durable
+    try:
+        pipeline, chunk_count = _build_project_index(db, project_id)
+    except Exception:
+        db.rollback()
+        raise
+    db.commit()
+    db.refresh(row)
+    pipeline.vector_store.prune_other_versions()  # safe: change is durable
+    return row, chunk_count
+
+
 def load_sample_documents(db: Session, project_id: int) -> tuple[list[Document], int]:
     """Register the bundled sample docs as ``Document`` rows for a project.
 
     Returns the created documents and the number of chunks they produce (the
-    same chunks the RAG pipeline indexes at run time).
+    same chunks the RAG pipeline indexes at run time). Uses the same stage ->
+    build+verify -> commit -> prune ordering as ``ingest_document``.
     """
     docs = document_loader.load_documents()
+    if not docs:
+        raise ValueError("Bundled sample documents are unavailable or contain no readable text.")
+    if get_project(db, project_id) is None:
+        raise ValueError(f"Project {project_id} not found")
     created: list[Document] = []
     for d in docs:
-        row = Document(
-            project_id=project_id,
-            filename=d.filename,
-            source_type=d.source_type,
-            content_preview=document_loader.preview(d.text),
-        )
-        db.add(row)
-        created.append(row)
+        created.append(_upsert_document(db, project_id, d))
+    db.flush()
+    try:
+        pipeline, chunk_count = _build_project_index(db, project_id)
+    except Exception:
+        db.rollback()
+        raise
     db.commit()
     for row in created:
         db.refresh(row)
-    chunk_count = len(document_loader.load_and_chunk())
+    pipeline.vector_store.prune_other_versions()
     return created, chunk_count
 
 
@@ -158,6 +274,9 @@ def create_and_run_eval(
     selected test cases -> store each ``EvalResult`` + ``TraceLog`` -> write the
     rolled-up averages back onto the run (status completed).
     """
+    if get_project(db, project_id) is None:
+        raise ValueError(f"Project {project_id} not found")
+    prompt_version = validate_prompt_version(prompt_version)
     settings = get_settings()
     model = model_name or settings.default_model
 
@@ -166,6 +285,12 @@ def create_and_run_eval(
     if test_case_ids:
         wanted = set(test_case_ids)
         test_cases = [tc for tc in test_cases if tc.id in wanted]
+        found = {tc.id for tc in test_cases}
+        if found != wanted:
+            missing = sorted(wanted - found)
+            raise ValueError(
+                f"Test case ids do not belong to project {project_id} or do not exist: {missing}"
+            )
 
     run = EvalRun(
         project_id=project_id,
@@ -184,14 +309,23 @@ def create_and_run_eval(
         db.refresh(run)
         return run
 
-    # Evaluate (persistence-agnostic core logic).
-    evaluation = run_evaluation(
-        test_cases=test_cases,
-        prompt_version=prompt_version,
-        model_name=model,
-        use_llm_judge=use_llm_judge,
-        docs_directory=docs_directory,
-    )
+    try:
+        pipeline = (
+            RAGPipeline.from_directory(docs_directory, model_name=model)
+            if docs_directory
+            else build_project_pipeline(db, project_id, model_name=model)
+        )
+        evaluation = run_evaluation(
+            test_cases=test_cases,
+            pipeline=pipeline,
+            prompt_version=prompt_version,
+            model_name=model,
+            use_llm_judge=use_llm_judge,
+        )
+    except Exception:
+        run.status = "failed"
+        db.commit()
+        raise
 
     # Persist per-case results.
     for r in evaluation.results:
@@ -206,6 +340,7 @@ def create_and_run_eval(
                 hallucination_risk=r.hallucination_risk,
                 answer_relevance=r.answer_relevance,
                 retrieval_score=r.retrieval_score,
+                retrieval_context_recall=r.retrieval_context_recall,
                 latency_seconds=r.latency_seconds,
                 token_usage=r.token_usage,
                 estimated_cost=r.estimated_cost,
@@ -232,8 +367,11 @@ def create_and_run_eval(
     run.avg_hallucination_risk = agg["avg_hallucination_risk"]
     run.avg_answer_relevance = agg["avg_answer_relevance"]
     run.avg_retrieval_score = agg["avg_retrieval_score"]
+    run.avg_retrieval_context_recall = agg["avg_retrieval_context_recall"]
     run.avg_latency_seconds = agg["avg_latency_seconds"]
     run.total_estimated_cost = agg["total_estimated_cost"]
+    run.model_name = evaluation.model_name
+    run.prompt_version = evaluation.prompt_version
     run.status = "completed"
 
     db.commit()
@@ -243,6 +381,20 @@ def create_and_run_eval(
 
 def get_eval_run(db: Session, run_id: int) -> EvalRun | None:
     return db.get(EvalRun, run_id)
+
+
+def get_owned_run(db: Session, project_id: int, run_id: int) -> EvalRun:
+    """Return a run only if it belongs to ``project_id``.
+
+    Enforces project ownership for run-scoped artifacts (results, failed cases,
+    traces, exports). A cross-project or missing run raises a clear error so the
+    caller returns a 404 / structured error instead of leaking another project's
+    data. The 'not found' phrasing lets API handlers map it to 404 uniformly.
+    """
+    run = db.get(EvalRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise ValueError(f"Run {run_id} not found in project {project_id}")
+    return run
 
 
 def list_eval_runs(db: Session, project_id: int | None = None) -> list[EvalRun]:
@@ -294,6 +446,8 @@ def compare_runs(db: Session, baseline_run_id: int, candidate_run_id: int) -> di
     if baseline is None or candidate is None:
         missing = baseline_run_id if baseline is None else candidate_run_id
         raise ValueError(f"Run {missing} not found")
+    if baseline.project_id != candidate.project_id:
+        raise ValueError("Runs from different projects cannot be compared")
 
     deltas = []
     improved_count = 0
@@ -403,6 +557,7 @@ def build_run_report(db: Session, run_id: int) -> dict:
             "hallucination_risk": r.hallucination_risk,
             "answer_relevance": r.answer_relevance,
             "retrieval_score": r.retrieval_score,
+            "retrieval_context_recall": r.retrieval_context_recall,
             "latency_seconds": r.latency_seconds,
             "estimated_cost": r.estimated_cost,
             "passed": r.passed,
@@ -426,6 +581,7 @@ def build_run_report(db: Session, run_id: int) -> dict:
             "avg_hallucination_risk": run.avg_hallucination_risk,
             "avg_answer_relevance": run.avg_answer_relevance,
             "avg_retrieval_score": run.avg_retrieval_score,
+            "avg_retrieval_context_recall": run.avg_retrieval_context_recall,
             "avg_latency_seconds": run.avg_latency_seconds,
             "total_estimated_cost": run.total_estimated_cost,
         },

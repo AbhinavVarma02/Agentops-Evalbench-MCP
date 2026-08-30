@@ -51,6 +51,7 @@ def _run_summary(run) -> dict:
         "avg_hallucination_risk": run.avg_hallucination_risk,
         "avg_answer_relevance": run.avg_answer_relevance,
         "avg_retrieval_score": run.avg_retrieval_score,
+        "avg_retrieval_context_recall": run.avg_retrieval_context_recall,
         "avg_latency_seconds": run.avg_latency_seconds,
         "total_estimated_cost": run.total_estimated_cost,
         "created_at": run.created_at.isoformat() if run.created_at else None,
@@ -66,6 +67,7 @@ def _result_summary(r) -> dict:
         "hallucination_risk": r.hallucination_risk,
         "answer_relevance": r.answer_relevance,
         "retrieval_score": r.retrieval_score,
+        "retrieval_context_recall": r.retrieval_context_recall,
         "latency_seconds": r.latency_seconds,
         "passed": r.passed,
         "failure_reason": r.failure_reason,
@@ -86,9 +88,12 @@ def run_eval(project_id: int, run_name: str = "mcp-run", prompt_version: str = "
     with session_scope() as db:
         if services.get_project(db, project_id) is None:
             return {"error": f"Project {project_id} not found"}
-        run = services.create_and_run_eval(
-            db, project_id=project_id, run_name=run_name, prompt_version=prompt_version
-        )
+        try:
+            run = services.create_and_run_eval(
+                db, project_id=project_id, run_name=run_name, prompt_version=prompt_version
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
         total, passed, failed = services.run_counts(db, run.id)
         summary = _run_summary(run)
         summary.update({"total_cases": total, "passed_cases": passed, "failed_cases": failed})
@@ -129,9 +134,11 @@ def compare_runs(baseline_run_id: int, candidate_run_id: int) -> dict:
 
 
 @mcp.tool()
-def export_report(run_id: int, format: str = "markdown") -> dict:
+def export_report(project_id: int, run_id: int, format: str = "markdown") -> dict:
     """Export a run's report to ``data/reports/`` and return its path + content.
 
+    ``project_id`` is required and validated: a run that belongs to a different
+    project returns a structured error instead of another project's report.
     ``format`` is 'markdown' or 'json'. Files are written only under the project's
     reports directory — no arbitrary paths.
     """
@@ -140,11 +147,13 @@ def export_report(run_id: int, format: str = "markdown") -> dict:
         return {"error": "format must be 'markdown' or 'json'"}
     with session_scope() as db:
         try:
-            report = services.build_run_report(db, run_id)
+            services.get_owned_run(db, project_id, run_id)
         except ValueError as exc:
             return {"error": str(exc)}
+        report = services.build_run_report(db, run_id)
     path = exporter.save_report(report, fmt)
     return {
+        "project_id": project_id,
         "run_id": run_id,
         "format": fmt,
         "saved_path": str(path),
@@ -160,11 +169,17 @@ def list_eval_runs(project_id: int) -> list[dict]:
 
 
 @mcp.tool()
-def get_failed_cases(run_id: int) -> list[dict]:
-    """Return the failed cases for a run, each with its failure reason."""
+def get_failed_cases(project_id: int, run_id: int) -> list[dict]:
+    """Return the failed cases for a run, each with its failure reason.
+
+    ``project_id`` is required and validated so a run owned by another project
+    returns a structured error rather than that project's failed cases.
+    """
     with session_scope() as db:
-        if services.get_eval_run(db, run_id) is None:
-            return [{"error": f"Run {run_id} not found"}]
+        try:
+            services.get_owned_run(db, project_id, run_id)
+        except ValueError as exc:
+            return [{"error": str(exc)}]
         return [_result_summary(r) for r in services.get_failed_cases(db, run_id)]
 
 

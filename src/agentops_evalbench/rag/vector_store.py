@@ -16,6 +16,7 @@ import logging
 import math
 import re
 from collections import Counter
+from pathlib import Path
 
 from ..config import get_settings
 
@@ -66,9 +67,16 @@ class BaseVectorStore:
     """Common interface shared by both backends."""
 
     backend: str = "base"
+    needs_indexing: bool = True
 
     def add_texts(self, texts: list[str]) -> None:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def reset(self) -> None:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def prune_other_versions(self) -> None:
+        """Remove stale replaced corpus versions. No-op for stores without them."""
 
     def query(self, text: str, k: int = 4) -> list[tuple[str, float]]:  # pragma: no cover
         raise NotImplementedError
@@ -83,6 +91,13 @@ class SimpleVectorStore(BaseVectorStore):
         self._texts: list[str] = []
         self._tfs: list[Counter] = []
         self._df: Counter = Counter()  # document frequency per term
+        self._n = 0
+
+    def reset(self) -> None:
+        """Remove every text from this in-memory store."""
+        self._texts.clear()
+        self._tfs.clear()
+        self._df.clear()
         self._n = 0
 
     def add_texts(self, texts: list[str]) -> None:
@@ -121,28 +136,83 @@ class SimpleVectorStore(BaseVectorStore):
 class ChromaVectorStore(BaseVectorStore):
     """ChromaDB-backed store using OpenAI embeddings.
 
-    A fresh collection is created on each build so re-indexing the sample docs
-    never leaves stale or duplicated chunks behind.
+    Collections are **project- and content-scoped**: the active collection name is
+    ``{base}_{fingerprint16}``. A corpus change therefore maps to a *new* collection
+    name, so building (or ``reset``-ing) a replacement never touches the currently
+    active collection of a *different* fingerprint. The old corpus stays intact and
+    usable until the replacement is fully built and verified, and stale versions are
+    removed only afterwards via :meth:`prune_other_versions`.
     """
 
     backend = "chromadb"
 
     def __init__(
-        self, collection_name: str, persist_dir, embedding_model: str, api_key: str
+        self,
+        collection_name: str,
+        persist_dir: Path,
+        embedding_model: str,
+        api_key: str,
+        corpus_fingerprint: str | None = None,
+        expected_count: int | None = None,
     ) -> None:
         import chromadb  # lazy import (optional dependency)
         from openai import OpenAI
 
         persist_dir.mkdir(parents=True, exist_ok=True)
         self._client = chromadb.PersistentClient(path=str(persist_dir))
-        try:
-            self._client.delete_collection(collection_name)
-        except Exception:
-            pass  # collection may not exist yet
-        self._collection = self._client.create_collection(collection_name)
+        self._base_name = collection_name
+        self._fingerprint = corpus_fingerprint
+        self._expected_count = expected_count
+        # Content-addressed collection name: a corpus change -> a new collection.
+        self._active_name = (
+            f"{collection_name}_{corpus_fingerprint[:16]}"
+            if corpus_fingerprint
+            else collection_name
+        )
+        self._collection = self._client.get_or_create_collection(self._active_name)
+        count = self._collection.count()
+        # Reuse only a fully-built collection. A partially-built (interrupted) one
+        # has count != expected and is rebuilt; it was never a valid active corpus.
+        self.needs_indexing = not (
+            count > 0 and (expected_count is None or count == expected_count)
+        )
         self._openai = OpenAI(api_key=api_key)
         self._embedding_model = embedding_model
+        self._count = 0 if self.needs_indexing else count
+
+    def reset(self) -> None:
+        """Delete and recreate only the fingerprint-scoped *active* collection.
+
+        Safe because a ``needs_indexing`` fingerprint collection is never the live
+        corpus (the live corpus of a different fingerprint has a different name).
+        """
+        try:
+            self._client.delete_collection(self._active_name)
+        except Exception:  # noqa: BLE001 - collection may not exist yet
+            pass
+        self._collection = self._client.create_collection(self._active_name)
         self._count = 0
+        self.needs_indexing = True
+
+    def prune_other_versions(self) -> None:
+        """Best-effort removal of superseded corpus versions for this project.
+
+        Deletes ``{base}`` and ``{base}_*`` collections except the active one. Only
+        call this *after* the replacement is active and any DB change is committed.
+        """
+        prefix = f"{self._base_name}_"
+        try:
+            names = [c.name for c in self._client.list_collections()]
+        except Exception:  # noqa: BLE001 - never fail cleanup
+            return
+        for name in names:
+            if name == self._active_name:
+                continue
+            if name == self._base_name or name.startswith(prefix):
+                try:
+                    self._client.delete_collection(name)
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
         resp = self._openai.embeddings.create(model=self._embedding_model, input=texts)
@@ -155,6 +225,9 @@ class ChromaVectorStore(BaseVectorStore):
         ids = [f"chunk-{self._count + i}" for i in range(len(texts))]
         self._collection.add(ids=ids, documents=list(texts), embeddings=embeddings)
         self._count += len(texts)
+        if self._fingerprint is not None:
+            self._collection.modify(metadata={"corpus_fingerprint": self._fingerprint})
+        self.needs_indexing = False
 
     def query(self, text: str, k: int = 4) -> list[tuple[str, float]]:
         q_emb = self._embed([text])[0]
@@ -172,6 +245,8 @@ class ChromaVectorStore(BaseVectorStore):
 def build_vector_store(
     collection_name: str = "agentops_eval",
     use_openai: bool | None = None,
+    corpus_fingerprint: str | None = None,
+    expected_count: int | None = None,
 ) -> BaseVectorStore:
     """Return the best available vector store.
 
@@ -189,6 +264,8 @@ def build_vector_store(
                 persist_dir=settings.chroma_dir,
                 embedding_model=settings.default_embedding_model,
                 api_key=settings.openai_api_key.get_secret_value(),
+                corpus_fingerprint=corpus_fingerprint,
+                expected_count=expected_count,
             )
             logger.info("Using ChromaDB vector store (OpenAI embeddings).")
             return store
@@ -197,3 +274,10 @@ def build_vector_store(
 
     logger.info("Using SimpleVectorStore (TF-IDF, offline).")
     return SimpleVectorStore()
+
+
+def collection_name_for_project(project_id: int) -> str:
+    """Return the stable, collision-safe Chroma collection for one project."""
+    if project_id <= 0:
+        raise ValueError("project_id must be a positive integer")
+    return f"agentops_project_{project_id}"

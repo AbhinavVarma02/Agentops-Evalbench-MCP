@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 
 from ..config import get_settings
@@ -37,9 +38,34 @@ PROMPT_LIBRARY: dict[str, str] = {
     ),
 }
 DEFAULT_PROMPT_VERSION = "v1"
+SUPPORTED_PROMPT_VERSIONS: tuple[str, ...] = tuple(PROMPT_LIBRARY)
 
 # Fallback message when retrieval finds nothing usable.
 _NO_CONTEXT_ANSWER = "I don't know based on the provided context."
+
+
+def validate_prompt_version(prompt_version: str | None) -> str:
+    """Return a supported prompt version or fail without silently falling back."""
+    version = DEFAULT_PROMPT_VERSION if prompt_version is None else prompt_version.strip()
+    if version not in PROMPT_LIBRARY:
+        supported = ", ".join(SUPPORTED_PROMPT_VERSIONS)
+        raise ValueError(
+            f"Unsupported prompt_version {version!r}. Supported versions: {supported}."
+        )
+    return version
+
+
+def corpus_fingerprint(chunks: list[Chunk]) -> str:
+    """Stable content digest used to decide whether a persisted index is current."""
+    digest = sha256()
+    for chunk in chunks:
+        digest.update(chunk.source.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(chunk.index).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(chunk.text.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def _estimate_tokens(text: str, model: str) -> int:
@@ -139,8 +165,37 @@ class RAGPipeline:
         chunks = load_and_chunk(directory, chunk_size=chunk_size, overlap=overlap)
         settings = get_settings()
         resolved_use_openai = settings.has_openai_key if use_openai is None else use_openai
-        store = build_vector_store(use_openai=resolved_use_openai)
-        store.add_texts([c.text for c in chunks])
+        return cls.from_chunks(
+            chunks,
+            model_name=model_name,
+            use_openai=resolved_use_openai,
+            top_k=top_k,
+        )
+
+    @classmethod
+    def from_chunks(
+        cls,
+        chunks: list[Chunk],
+        collection_name: str = "agentops_eval",
+        model_name: str | None = None,
+        use_openai: bool | None = None,
+        top_k: int = 4,
+    ) -> RAGPipeline:
+        """Build or reuse an index for an explicit, already-persisted corpus."""
+        settings = get_settings()
+        resolved_use_openai = settings.has_openai_key if use_openai is None else use_openai
+        fingerprint = corpus_fingerprint(chunks)
+        store = build_vector_store(
+            collection_name=collection_name,
+            use_openai=resolved_use_openai,
+            corpus_fingerprint=fingerprint,
+            expected_count=len(chunks),
+        )
+        if store.needs_indexing:
+            # reset() only touches the new-version (fingerprint-scoped) collection,
+            # so a failed embed/insert below never destroys the active old corpus.
+            store.reset()
+            store.add_texts([chunk.text for chunk in chunks])
         return cls(store, model_name=model_name, use_openai=resolved_use_openai, top_k=top_k)
 
     @classmethod
@@ -157,12 +212,13 @@ class RAGPipeline:
 
     def answer(self, question: str, prompt_version: str = DEFAULT_PROMPT_VERSION) -> RagResult:
         """Retrieve context and generate an answer, timing the whole operation."""
+        prompt_version = validate_prompt_version(prompt_version)
         start = time.perf_counter()
 
         retrieved = self.retrieve(question)
         context_chunks = [text for text, _score in retrieved]
         context_text = "\n\n".join(context_chunks)
-        system_prompt = PROMPT_LIBRARY.get(prompt_version, PROMPT_LIBRARY[DEFAULT_PROMPT_VERSION])
+        system_prompt = PROMPT_LIBRARY[prompt_version]
 
         if self.use_openai:
             answer_text, token_usage, used_openai = self._generate_openai(

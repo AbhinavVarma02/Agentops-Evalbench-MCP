@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 from ..config import PROJECT_ROOT
@@ -20,6 +21,10 @@ SAMPLE_DOCS_DIR = PROJECT_ROOT / "data" / "sample_docs"
 
 # extension -> source_type label stored on the Document row
 SUPPORTED_EXTS: dict[str, str] = {".md": "markdown", ".txt": "text", ".pdf": "pdf"}
+
+
+class DocumentLoadError(ValueError):
+    """Raised when an uploaded document cannot be safely parsed."""
 
 
 @dataclass
@@ -46,17 +51,42 @@ def preview(text: str, n: int = 280) -> str:
     return flat[:n] + ("…" if len(flat) > n else "")
 
 
-def _read_pdf(path: Path) -> str:
-    """Extract text from a PDF using pypdf. Returns '' if pypdf is unavailable."""
+def _read_pdf_bytes(content: bytes) -> str:
+    """Extract text from PDF bytes, with a clear error for invalid input."""
     try:
         from pypdf import PdfReader  # lazy import; optional dependency
-    except Exception:
-        return ""
+    except ImportError as exc:
+        raise DocumentLoadError("PDF support requires the 'pypdf' package.") from exc
     try:
-        reader = PdfReader(str(path))
+        reader = PdfReader(BytesIO(content))
         return "\n\n".join((page.extract_text() or "") for page in reader.pages)
-    except Exception:
-        return ""
+    except Exception as exc:
+        raise DocumentLoadError("The PDF is unreadable or malformed.") from exc
+
+
+def load_document_bytes(filename: str, content: bytes) -> LoadedDocument:
+    """Validate and parse one uploaded TXT, Markdown, or PDF document."""
+    safe_name = Path((filename or "").replace("\\", "/")).name
+    if not safe_name or safe_name in {".", ".."} or "\x00" in safe_name:
+        raise DocumentLoadError("A safe filename is required.")
+    ext = Path(safe_name).suffix.lower()
+    if ext not in SUPPORTED_EXTS:
+        allowed = ", ".join(sorted(SUPPORTED_EXTS))
+        raise DocumentLoadError(f"Unsupported file type {ext or '(none)'}. Allowed: {allowed}.")
+    if not content:
+        raise DocumentLoadError("The uploaded document is empty.")
+
+    source_type = SUPPORTED_EXTS[ext]
+    if source_type == "pdf":
+        text = _read_pdf_bytes(content)
+    else:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DocumentLoadError("Text and Markdown documents must be valid UTF-8.") from exc
+    if not text.strip():
+        raise DocumentLoadError("The document contains no readable text.")
+    return LoadedDocument(filename=safe_name, source_type=source_type, text=text)
 
 
 def load_documents(directory: str | Path = SAMPLE_DOCS_DIR) -> list[LoadedDocument]:
@@ -70,13 +100,10 @@ def load_documents(directory: str | Path = SAMPLE_DOCS_DIR) -> list[LoadedDocume
         ext = path.suffix.lower()
         if not path.is_file() or ext not in SUPPORTED_EXTS:
             continue
-        source_type = SUPPORTED_EXTS[ext]
-        if source_type == "pdf":
-            text = _read_pdf(path)
-        else:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        if text.strip():
-            docs.append(LoadedDocument(filename=path.name, source_type=source_type, text=text))
+        try:
+            docs.append(load_document_bytes(path.name, path.read_bytes()))
+        except DocumentLoadError:
+            continue
     return docs
 
 

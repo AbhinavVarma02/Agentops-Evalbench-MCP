@@ -66,6 +66,11 @@ def test_render_markdown_has_all_sections(sample_report):
     # Threshold marks are present.
     assert "✅" in md
     assert "Why did it fail?" in md
+    # Cost is labelled generation-only and never claimed as total provider spend.
+    assert "Estimated generation cost (USD)" in md
+    assert "inference cost" not in md.lower()
+    assert "total openai spend" not in md.lower()
+    assert "optional LLM-judge costs are not tracked" in md
 
 
 def test_render_json_round_trips(sample_report):

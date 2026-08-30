@@ -51,6 +51,15 @@ def test_retrieval_quality_reflects_key_term_coverage():
     assert metrics.retrieval_quality_score("anything", "") == 0.0
 
 
+def test_ground_truth_context_recall_is_separate_and_honest():
+    ground_truth = "alpha beta gamma delta"
+    assert metrics.retrieval_context_recall_score(ground_truth, ground_truth) == 1.0
+    assert metrics.retrieval_context_recall_score("alpha beta", ground_truth) == 0.5
+    assert metrics.retrieval_context_recall_score("unrelated material", ground_truth) == 0.0
+    assert metrics.retrieval_context_recall_score("some context", None) is None
+    assert metrics.retrieval_context_recall_score("some context", "   ") is None
+
+
 def test_scores_are_bounded():
     scores = metrics.custom_scores("q", "a totally unrelated answer", CONTEXT)
     for value in (
