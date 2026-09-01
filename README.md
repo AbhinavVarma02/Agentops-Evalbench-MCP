@@ -10,6 +10,15 @@ This project focuses on the production layer of AI systems: **evaluation, debugg
 
 ---
 
+## Live Demo
+
+- **Live Dashboard:** [https://agentops-evalbench-mcp.streamlit.app](https://agentops-evalbench-mcp.streamlit.app)
+- **FastAPI Backend:** [https://agentops-evalbench-api.onrender.com](https://agentops-evalbench-api.onrender.com)
+- **Interactive Swagger Docs:** [https://agentops-evalbench-api.onrender.com/docs](https://agentops-evalbench-api.onrender.com/docs)
+- **Health Check:** [https://agentops-evalbench-api.onrender.com/health](https://agentops-evalbench-api.onrender.com/health)
+
+> **Demo configuration:** The public deployment runs in deterministic offline mode without an OpenAI API key, so it incurs no external LLM inference cost. Persistent application data is stored in Supabase PostgreSQL. The free Render backend may take additional time to wake after inactivity.
+
 ## Highlights
 
 - RAG evaluation workflow with project-scoped document loading, retrieval, generation, and scoring
